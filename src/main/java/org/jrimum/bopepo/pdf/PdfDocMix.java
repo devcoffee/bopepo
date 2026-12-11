@@ -45,6 +45,8 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.Map.Entry;
 import java.util.WeakHashMap;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 import org.apache.log4j.Logger;
 import org.jrimum.utilix.Collections;
@@ -54,8 +56,12 @@ import org.jrimum.utilix.text.Strings;
 
 import com.lowagie.text.Image;
 import com.lowagie.text.pdf.AcroFields;
+import com.lowagie.text.pdf.BaseFont;
 import com.lowagie.text.pdf.PdfBoolean;
+import com.lowagie.text.pdf.PdfDictionary;
 import com.lowagie.text.pdf.PdfName;
+import com.lowagie.text.pdf.PdfNumber;
+import com.lowagie.text.pdf.PdfString;
 import com.lowagie.text.pdf.PdfReader;
 import com.lowagie.text.pdf.PdfStamper;
 
@@ -72,6 +78,26 @@ import com.lowagie.text.pdf.PdfStamper;
 public class PdfDocMix {
 
 	private static final Logger LOG = Logger.getLogger(PdfDocMix.class);
+
+	/**
+	 * Fonte e tamanho na aparência padrão (DA) do campo, ex.: "0 0 0 rg /He 10 Tf".
+	 */
+	private static final Pattern DA_FONTE = Pattern.compile("/(\\S+)\\s+(\\d+(?:\\.\\d+)?)\\s+Tf");
+
+	/**
+	 * Flag de campo de texto multilinha (PDF 1.7, tabela 228).
+	 */
+	private static final int FF_MULTILINHA = 1 << 12;
+
+	/**
+	 * Espaço que o iText reserva nas laterais do texto dentro do campo.
+	 */
+	private static final float MARGEM_HORIZONTAL_CAMPO = 4f;
+
+	/**
+	 * Menor tamanho de fonte usado ao reduzir um texto que não cabe no campo.
+	 */
+	private static final float TAMANHO_MINIMO_FONTE = 4f;
 	
 	private PdfReader reader;
 	private PdfStamper stamper;
@@ -1061,11 +1087,91 @@ public class PdfDocMix {
 		if (hasElement(txtMap)) {
 			for (Entry<String, String> e : txtMap.entrySet()) {
 				try {
+					reduzirFonteSeNaoCouber(e.getKey(), e.getValue());
 					form.setField(e.getKey(), e.getValue());
 				} catch (Exception ex) {
 					Exceptions.throwIllegalStateException(ex);
 				}
 			}
+		}
+	}
+
+	/**
+	 * Campo de texto de uma linha não quebra o texto: o que passa da largura
+	 * fica escondido e some na impressão. Quando o texto não cabe com a fonte
+	 * do template, reduz a fonte do campo só o necessário para caber. Texto
+	 * que cabe mantém a fonte do template.
+	 * 
+	 * @param campo
+	 *            nome do campo no template
+	 * @param texto
+	 *            texto que será colocado no campo
+	 * 
+	 * @since 0.2
+	 */
+	private void reduzirFonteSeNaoCouber(String campo, String texto) {
+
+		if (isBlank(texto)) {
+			return;
+		}
+
+		AcroFields.Item item = form.getFieldItem(campo);
+		float[] posicoes = form.getFieldPositions(campo);
+
+		if (isNull(item) || isNull(posicoes) || !hasElement(item.merged)) {
+			return;
+		}
+
+		PdfDictionary dic = (PdfDictionary) item.merged.get(0);
+
+		if (!PdfName.TX.equals(dic.get(PdfName.FT))) {
+			return;
+		}
+
+		PdfNumber flags = (PdfNumber) PdfReader.getPdfObject(dic.get(PdfName.FF));
+
+		if (isNotNull(flags) && (flags.intValue() & FF_MULTILINHA) != 0) {
+			return;
+		}
+
+		PdfString da = (PdfString) PdfReader.getPdfObject(dic.get(PdfName.DA));
+
+		if (isNull(da)) {
+			return;
+		}
+
+		Matcher m = DA_FONTE.matcher(da.toUnicodeString());
+
+		if (!m.find()) {
+			return;
+		}
+
+		float tamanho = Float.parseFloat(m.group(2));
+
+		if (tamanho <= 0) {
+			return; // tamanho automático: o iText já ajusta
+		}
+
+		// posições: [página, llx, lly, urx, ury] para cada widget do campo
+		float largura = Float.MAX_VALUE;
+		for (int i = 0; i + 4 < posicoes.length; i += 5) {
+			largura = Math.min(largura, posicoes[i + 3] - posicoes[i + 1]);
+		}
+		largura -= MARGEM_HORIZONTAL_CAMPO;
+
+		try {
+			// Os templates usam Helvetica (/He, /HeBo); outras fontes são
+			// medidas pela Helvetica de mesmo peso, que tem métricas próximas.
+			String fonte = m.group(1).contains("Bo") ? BaseFont.HELVETICA_BOLD : BaseFont.HELVETICA;
+			BaseFont bf = BaseFont.createFont(fonte, BaseFont.WINANSI, BaseFont.NOT_EMBEDDED);
+			float larguraTexto = bf.getWidthPoint(texto, tamanho);
+
+			if (larguraTexto > largura && largura > 0) {
+				float novo = (float) Math.floor(tamanho * largura / larguraTexto * 10) / 10;
+				form.setFieldProperty(campo, "textsize", Float.valueOf(Math.max(novo, TAMANHO_MINIMO_FONTE)), null);
+			}
+		} catch (Exception ex) {
+			LOG.warn("Nao foi possivel ajustar a fonte do campo " + campo, ex);
 		}
 	}
 
